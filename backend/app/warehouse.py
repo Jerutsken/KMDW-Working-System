@@ -12,9 +12,9 @@ SOURCE_TABLES = (
     "flights_raw",
     "airports_raw",
     "passengers_raw",
-    "agency_raw",
-    "corporate_raw",
-    "kafka_raw",
+    "travel_agency_sales_001.csv",
+    "factairlinesales_source1_corporate_raw",
+    "kafka_messages_airport_raw",
 )
 
 SALES_SUMMARY_SQL = """
@@ -81,7 +81,7 @@ async def get_warehouse_summary() -> dict[str, Any]:
                 FROM pg_catalog.pg_class AS relation
                 JOIN pg_catalog.pg_namespace AS nsp
                   ON nsp.oid = relation.relnamespace
-                WHERE nsp.nspname = 'stg'
+                WHERE nsp.nspname = 'public'
                   AND relation.relname = ANY($1::text[])
                   AND relation.relkind IN ('r', 'p')
                 """,

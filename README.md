@@ -2,7 +2,7 @@
 
 This bundle wires the React/Vite frontend to a FastAPI service, supports CSV/JSON/TXT uploads into a persistent staging directory, records activity, checks API health, validates Supabase access tokens, provides read-only warehouse reporting, and includes an ordered PostgreSQL SQL-module runner.
 
-> **Scope note:** Silver and Gold data are already prepared in Supabase. The reporting API reads those objects using a separate read-only database URL. The original cleaning SQL modules are not included in this workspace, so the SQL runner continues to reject pipeline runs when required modules are missing rather than inventing transformations.
+> **Scope note:** The new Supabase project now contains the imported public source tables plus the adapted Silver/Gold schemas and reporting views. Ordered, version-controlled transformation modules are in `backend/sql`; they preserve the imported `public` tables and write to `stg`, `dw`, and `mart`. The passenger and Kafka sources were imported in structured form, so their original line/JSON serialization is not preserved. A restricted `kmdw_dashboard_reader` role and `SUPABASE_READONLY_DB_URL` are configured for dashboard reporting.
 
 ## Run locally (Docker)
 

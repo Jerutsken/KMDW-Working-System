@@ -18,6 +18,6 @@ This is the actual SQL logic currently stored for those views, not the original 
 5. **Disruption rate definition:** `mart.q1_flight_revenue_vs_disruption` adds delayed-event and cancelled-event counts for its disruption numerator. Confirm that these flags are mutually exclusive or that double-counting an event with both flags is intended.
 6. **Return-after-status definition:** `mart.q3_return_after_status` counts a passenger as returning when any later sale has a sale date after the experienced flight date, matched using `source_passenger_id`. Confirm that this cross-channel, date-based rule is the intended definition.
 
-## Status and next input needed
+## Status
 
-The database-resident view logic has been exported and reviewed. The requested review of the original Silver/Gold table-building SQL remains blocked because those scripts are not stored in the database or present in this workspace. To complete that part, provide the team's original reviewed SQL files (including the ordered modules listed in [`backend/sql/README.md`](../backend/sql/README.md)). Do not use the PDF as executable SQL.
+The database-resident view logic has been exported. The ZIP also contains a cleaning PDF with the group's Silver SQL and Gold design/code excerpts; those rules are mapped to the new project's imported table schemas in [`raw-import-mapping.md`](./raw-import-mapping.md). The PDF is useful as the transformation specification, but it is not a set of standalone, directly executable module files. Its SQL must be transcribed into version-controlled modules and adapted to the new import relation names, column casing, and already-structured passenger/Kafka data before execution. Do not execute extracted PDF text as a single script.
