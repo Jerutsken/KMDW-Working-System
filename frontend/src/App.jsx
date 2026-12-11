@@ -118,9 +118,14 @@ function App() {
 
       const imported = data.ingestion?.imported || [];
       const warnings = data.ingestion?.warnings || [];
+      const importedRows = imported.reduce((total, file) => total + Number(file.rows || 0), 0);
+      const removedDuplicates = imported.reduce(
+        (total, file) => total + Number(file.duplicates_removed || 0),
+        0
+      );
       const outcome = imported.length
-        ? `Imported ${imported.length} staged snapshot file(s).`
-        : 'No supported staged snapshots; rebuilt from current source tables.';
+        ? `Processed ${importedRows} input row(s) from ${imported.length} staged CSV(s); removed ${removedDuplicates} exact duplicate row(s).`
+        : 'No supported staged CSVs; rebuilt from current source tables.';
       setPipelineActionMessage(
         `Pipeline run #${data.run_id} succeeded. ${outcome}${warnings.length ? ` ${warnings.join(' ')}` : ''}`
       );
@@ -215,7 +220,7 @@ function App() {
           </article>
 
           <article className="panel pipeline-panel" id="pipeline">
-            <div className="panel-heading"><div><h2>Data pipeline</h2><p>Load staged snapshots, then rebuild Silver and Gold.</p></div><button className="primary-button pipeline-run-button" type="button" onClick={runPipeline} disabled={pipelineRunning}>{pipelineRunning ? 'Running…' : 'Run pipeline'} <Activity size={15}/></button></div>
+            <div className="panel-heading"><div><h2>Data pipeline</h2><p>Append staged CSVs, deduplicate, then rebuild Silver and Gold.</p></div><button className="primary-button pipeline-run-button" type="button" onClick={runPipeline} disabled={pipelineRunning}>{pipelineRunning ? 'Running…' : 'Run pipeline'} <Activity size={15}/></button></div>
             <div className="pipeline">
               <div className="pipeline-step"><div className="stage-icon stage-gray"><UploadCloud size={19}/></div><div><b>Stage</b><small>File landing area</small></div><span className="stage-tag">Input</span></div>
               <div className="pipeline-connector"></div>
@@ -225,7 +230,7 @@ function App() {
               <div className="pipeline-connector"></div>
               <div className="pipeline-step"><div className="stage-icon stage-green"><CheckCircle2 size={19}/></div><div><b>Gold</b><small>Analytics-ready data</small></div><span className="stage-tag">Curated</span></div>
             </div>
-            <div className="pipeline-note"><Activity size={16}/><span>Supported staged CSVs replace their matching source tables on click. Live Kafka runs separately.</span></div>
+            <div className="pipeline-note"><Activity size={16}/><span>Supported CSVs append to source tables; exact duplicates are removed before Silver/Gold rebuild. Live Kafka runs separately.</span></div>
             {pipelineActionMessage && <div className="notice" role="status">{pipelineActionMessage}</div>}
             {pipelineActionError && <div className="notice pipeline-action-error" role="alert">{pipelineActionError}</div>}
           </article>

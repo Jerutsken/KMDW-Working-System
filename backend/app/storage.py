@@ -88,11 +88,12 @@ def update_claimed_uploads(run_id, status, detail=None):
             (status, detail, run_id),
         )
 
-def mark_imported_uploads_processed():
+def mark_imported_uploads_processed(run_id):
     with connect() as c:
         c.execute(
             """UPDATE uploads SET status='Processed', status_detail=NULL
-               WHERE status='Imported'"""
+               WHERE pipeline_run_id=? AND status='Imported'""",
+            (run_id,),
         )
 
 def note_imported_uploads_pipeline_failure(run_id, detail):

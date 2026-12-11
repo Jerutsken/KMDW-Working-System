@@ -60,6 +60,18 @@ class PipelineRunStorageTests(unittest.TestCase):
         self.assertEqual(result["modules"][0]["status"], "completed")
         self.assertEqual(storage.count_pipeline_runs(), 1)
 
+    def test_processing_completion_only_updates_uploads_from_that_run(self):
+        first = storage.add_upload("first.csv", "first.csv", 10, ".csv")
+        second = storage.add_upload("second.csv", "second.csv", 10, ".csv")
+        storage.update_upload_status(first, "Imported", "loaded", 10)
+        storage.update_upload_status(second, "Imported", "loaded", 11)
+
+        storage.mark_imported_uploads_processed(11)
+
+        uploads = {item["id"]: item for item in storage.list_uploads()}
+        self.assertEqual(uploads[first]["status"], "Imported")
+        self.assertEqual(uploads[second]["status"], "Processed")
+
 
 class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

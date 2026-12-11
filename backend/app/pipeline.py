@@ -93,7 +93,7 @@ async def run_pipeline():
                 run_id,
                 active_module,
                 "completed",
-                f"Imported {len(ingestion['imported'])} snapshot file(s); "
+                f"Appended {len(ingestion['imported'])} staged file(s); "
                 f"{len(ingestion['unsupported'])} unsupported file(s).",
             )
             active_module = None
@@ -136,7 +136,7 @@ async def run_pipeline():
                 finish_pipeline_module(run_id, module, "completed")
                 active_module = None
 
-            mark_imported_uploads_processed()
+            mark_imported_uploads_processed(run_id)
             complete_pipeline_run(run_id)
             result = get_pipeline_run(run_id)
             if result is None:
@@ -173,7 +173,7 @@ async def run_pipeline():
         if active_module != "staged_ingestion":
             note_imported_uploads_pipeline_failure(
                 run_id,
-                f"Imported snapshot; pipeline stopped at {active_module or 'pipeline'}.",
+                f"Appended rows; pipeline stopped at {active_module or 'pipeline'}.",
             )
         logger.exception("Pipeline run %s failed", run_id)
         if isinstance(exc, (StagedUploadError, MissingRequiredSources)):

@@ -25,6 +25,8 @@ class Dataset:
     table: str
     columns: tuple[str, ...]
     reader: Callable[[Path], list[tuple]]
+    dedupe_columns: tuple[str, ...]
+    sequence_column: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,7 +73,7 @@ def _read_text_rows(path, headers, airport_rows=False):
             records.append(tuple(row))
 
     if not records:
-        raise StagedUploadError("CSV contains no data records; refusing to replace the source.")
+        raise StagedUploadError("CSV contains no data records; nothing to append.")
     return records
 
 
@@ -147,6 +149,7 @@ DATASETS = (
         "airlines_raw",
         ("AirlineKey", "AirlineName", "Alliance"),
         lambda path: _read_text_rows(path, ("AirlineKey", "AirlineName", "Alliance")),
+        ("AirlineKey", "AirlineName", "Alliance"),
     ),
     Dataset(
         "flights",
@@ -158,6 +161,7 @@ DATASETS = (
             path,
             ("FlightKey", "OriginAirportKey", "DestinationAirportKey", "AircraftType"),
         ),
+        ("FlightKey", "OriginAirportKey", "DestinationAirportKey", "AircraftType"),
     ),
     Dataset(
         "airports",
@@ -170,6 +174,7 @@ DATASETS = (
             ("AirportKey", "AirportName", "City", "Country"),
             airport_rows=True,
         ),
+        ("AirportKey", "AirportName", "City", "Country"),
     ),
     Dataset(
         "agency",
@@ -208,6 +213,16 @@ DATASETS = (
                 "TotalAmount",
             ),
         ),
+        (
+            "TransactionID",
+            "TransactionDate",
+            "PassengerID",
+            "FlightID",
+            "TicketPrice",
+            "Taxes",
+            "BaggageFees",
+            "TotalAmount",
+        ),
     ),
     Dataset(
         "corporate",
@@ -234,6 +249,16 @@ DATASETS = (
             "totalamount",
         ),
         _read_corporate_rows,
+        (
+            "transactionid",
+            "datekey",
+            "passengerkey",
+            "flightkey",
+            "ticketprice",
+            "taxes",
+            "baggagefees",
+            "totalamount",
+        ),
     ),
     Dataset(
         "passenger_history",
@@ -250,6 +275,8 @@ DATASETS = (
             "parsed_field_count",
         ),
         _read_passenger_rows,
+        ("line",),
+        "lineno",
     ),
     Dataset(
         "kafka_history",
@@ -267,6 +294,8 @@ DATASETS = (
             "update_time",
         ),
         _read_kafka_rows,
+        ("msg",),
+        "import_row_number",
     ),
 )
 DATASETS_BY_HEADERS = {dataset.headers: dataset for dataset in DATASETS}
@@ -334,53 +363,63 @@ async def ingest_staged_uploads(connection, run_id):
                 PreparedUpload(upload["id"], upload["original_name"], dataset, records)
             )
 
-        dataset_uploads = {}
-        for item in prepared:
-            dataset_uploads.setdefault(item.dataset.key, []).append(item)
-        duplicates = [
-            item
-            for items in dataset_uploads.values()
-            if len(items) > 1
-            for item in items
-        ]
-        if duplicates:
-            names = ", ".join(item.filename for item in duplicates)
-            for item in duplicates:
-                update_upload_status(
-                    item.upload_id,
-                    "Failed",
-                    "Multiple staged snapshots target the same source; import one file at a time.",
-                    run_id,
-                )
-            raise StagedUploadError(f"Ambiguous duplicate snapshots: {names}.")
-
+        imported_details = []
         if prepared:
             async with connection.transaction():
                 for item in prepared:
                     dataset = item.dataset
-                    await connection.execute(
-                        f'TRUNCATE TABLE "{dataset.schema}"."{dataset.table}"'
-                    )
-                    await connection.copy_records_to_table(
-                        dataset.table,
-                        schema_name=dataset.schema,
-                        records=item.records,
-                        columns=dataset.columns,
+                    records = item.records
+                    if dataset.sequence_column:
+                        current_max = await connection.fetchval(
+                            f'SELECT COALESCE(MAX("{dataset.sequence_column}"), 0) '
+                            f'FROM "{dataset.schema}"."{dataset.table}"'
+                        )
+                        records = [
+                            (row[0] + current_max, *row[1:])
+                            for row in records
+                        ]
+
+                    if dataset.key == "corporate":
+                        appended = await _append_corporate_rows(connection, records)
+                        duplicates_removed = len(records) - appended
+                    else:
+                        await connection.copy_records_to_table(
+                            dataset.table,
+                            schema_name=dataset.schema,
+                            records=records,
+                            columns=dataset.columns,
+                        )
+                        duplicates_removed = await _remove_exact_duplicates(
+                            connection, dataset
+                        )
+
+                    imported_details.append(
+                        {
+                            "upload_id": item.upload_id,
+                            "filename": item.filename,
+                            "dataset": dataset.key,
+                            "rows": len(item.records),
+                            "duplicates_removed": duplicates_removed,
+                            "schema": dataset.schema,
+                            "table": dataset.table,
+                        }
                     )
             database_committed = True
 
-        for item in prepared:
+        for detail in imported_details:
             update_upload_status(
-                item.upload_id,
+                detail["upload_id"],
                 "Imported",
-                f"Loaded {len(item.records)} records into {item.dataset.schema}.{item.dataset.table} as a full snapshot.",
+                f"Processed {detail['rows']} input row(s) for "
+                f"{detail['schema']}.{detail['table']}; removed "
+                f"{detail['duplicates_removed']} exact duplicate row(s).",
                 run_id,
             )
             summary["imported"].append(
                 {
-                    "filename": item.filename,
-                    "dataset": item.dataset.key,
-                    "rows": len(item.records),
+                    key: value
+                    for key, value in detail.items()
+                    if key not in {"upload_id", "schema", "table"}
                 }
             )
         summary["unsupported"] = unsupported
@@ -395,7 +434,7 @@ async def ingest_staged_uploads(connection, run_id):
         update_claimed_uploads(
             run_id,
             "Staged",
-            "Pipeline was cancelled before this snapshot finished importing.",
+            "Pipeline was cancelled before staged rows finished importing.",
         )
         raise
     except StagedUploadError:
@@ -406,12 +445,12 @@ async def ingest_staged_uploads(connection, run_id):
         )
         raise
     except Exception as exc:
-        logger.exception("Staged snapshot import failed for pipeline run %s", run_id)
+        logger.exception("Staged row append failed for pipeline run %s", run_id)
         detail = (
-            "Warehouse snapshots were committed, but upload status tracking failed; "
-            "rerun the pipeline to safely reapply the snapshots."
+            "Warehouse rows were committed, but upload status tracking failed; "
+            "rerun the pipeline to safely reapply and deduplicate them."
             if database_committed
-            else "Snapshot import transaction failed; pipeline stopped without replacing sources."
+            else "Append transaction failed; pipeline stopped without changing source tables."
         )
         update_claimed_uploads(
             run_id,
@@ -419,5 +458,92 @@ async def ingest_staged_uploads(connection, run_id):
             detail,
         )
         raise StagedUploadError(
-            f"Staged snapshot import failed ({type(exc).__name__}); {detail}"
+            f"Staged append failed ({type(exc).__name__}); {detail}"
         ) from exc
+
+
+async def _remove_exact_duplicates(connection, dataset):
+    schema = f'"{dataset.schema}"'
+    table = f'"{dataset.table}"'
+    partition_columns = ", ".join(f'"{column}"' for column in dataset.dedupe_columns)
+    command = await connection.execute(
+        f"""
+        DELETE FROM {schema}.{table} AS target
+        USING (
+            SELECT row_id
+            FROM (
+                SELECT ctid AS row_id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY {partition_columns}
+                           ORDER BY ctid
+                       ) AS duplicate_number
+                FROM {schema}.{table}
+            ) AS ranked
+            WHERE duplicate_number > 1
+        ) AS duplicates
+        WHERE target.ctid = duplicates.row_id
+        """
+    )
+    return int(command.rsplit(" ", 1)[-1])
+
+
+async def _append_corporate_rows(connection, records):
+    records_by_id = {}
+    for record in records:
+        transaction_id = record[0]
+        previous = records_by_id.get(transaction_id)
+        if previous is not None and previous != record:
+            raise StagedUploadError(
+                f"Conflicting corporate rows use transactionid {transaction_id}; "
+                "resolve the conflict before importing."
+            )
+        records_by_id[transaction_id] = record
+
+    unique_records = list(records_by_id.values())
+    transaction_ids = [record[0] for record in unique_records]
+    existing_rows = await connection.fetch(
+        """SELECT transactionid, datekey, passengerkey, flightkey,
+                  ticketprice, taxes, baggagefees, totalamount
+           FROM public.factairlinesales_source1_corporate_raw
+           WHERE transactionid = ANY($1::integer[])""",
+        transaction_ids,
+    )
+    existing_by_id = {
+        row["transactionid"]: tuple(
+            row[column]
+            for column in (
+                "transactionid",
+                "datekey",
+                "passengerkey",
+                "flightkey",
+                "ticketprice",
+                "taxes",
+                "baggagefees",
+                "totalamount",
+            )
+        )
+        for row in existing_rows
+    }
+
+    new_records = []
+    for record in unique_records:
+        existing = existing_by_id.get(record[0])
+        if existing is not None and existing != record:
+            raise StagedUploadError(
+                f"Corporate transactionid {record[0]} already exists with different "
+                "values; resolve the conflict before importing."
+            )
+        if existing is None:
+            new_records.append(record)
+
+    if new_records:
+        placeholders = ", ".join(f"${index}" for index in range(1, 9))
+        await connection.executemany(
+            f"""INSERT INTO public.factairlinesales_source1_corporate_raw
+                (transactionid, datekey, passengerkey, flightkey,
+                 ticketprice, taxes, baggagefees, totalamount)
+                VALUES ({placeholders})
+                ON CONFLICT (transactionid) DO NOTHING""",
+            new_records,
+        )
+    return len(new_records)
