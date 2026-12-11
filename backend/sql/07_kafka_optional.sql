@@ -1,26 +1,38 @@
-DELETE FROM stg.rejects WHERE source_name = 'public.kafka_messages_airport_raw';
-DELETE FROM stg.quality_log WHERE source_name = 'public.kafka_messages_airport_raw';
+DELETE FROM stg.rejects
+WHERE source_name IN (
+    'public.kafka_messages_airport_raw',
+    'bronze.kafka_raw_history',
+    'bronze.kafka_messages'
+);
+DELETE FROM stg.quality_log
+WHERE source_name IN (
+    'public.kafka_messages_airport_raw',
+    'bronze.kafka_raw_history',
+    'bronze.kafka_messages'
+);
 DROP TABLE IF EXISTS stg.kafka_status_clean;
 
 CREATE TABLE stg.kafka_status_clean AS
 WITH source_rows AS (
     SELECT
-        NULLIF(TRIM(source.event_id), '') AS event_id,
-        COALESCE(NULLIF(TRIM(source.flight_id), ''), 'UNKNOWN') AS flight_id,
+        source_name,
+        NULLIF(TRIM(event_id), '') AS event_id,
+        COALESCE(NULLIF(TRIM(flight_id), ''), 'UNKNOWN') AS flight_id,
         CASE
-            WHEN TRIM(source.flight_date) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-                THEN TRIM(source.flight_date)::DATE
+            WHEN TRIM(flight_date) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+                THEN TRIM(flight_date)::DATE
             ELSE NULL
         END AS flight_date,
-        NULLIF(TRIM(source.status), '') AS status,
-        source.delay_minutes::INT AS delay_minutes,
-        source.update_time,
-        TO_JSONB(source)::TEXT AS raw_text,
+        NULLIF(TRIM(status), '') AS status,
+        delay_minutes,
+        update_time,
         ROW_NUMBER() OVER (
-            PARTITION BY NULLIF(TRIM(source.event_id), '')
-            ORDER BY source.update_time DESC NULLS LAST
+            PARTITION BY NULLIF(TRIM(event_id), '')
+            ORDER BY update_time DESC NULLS LAST, source_priority DESC,
+                     import_row_number DESC NULLS LAST,
+                     topic, partition_id DESC, offset_id DESC, raw_text DESC
         ) AS rn
-    FROM public.kafka_messages_airport_raw AS source
+    FROM bronze.v_kafka_source_records
 ),
 valid_events AS (
     SELECT *
@@ -42,20 +54,23 @@ WHERE rn = 1;
 
 WITH checked AS (
     SELECT
-        NULLIF(TRIM(source.event_id), '') AS event_id,
-        source.flight_date,
-        NULLIF(TRIM(source.status), '') AS status,
-        source.update_time,
-        TO_JSONB(source)::TEXT AS raw_text,
+        source_name,
+        raw_text,
+        NULLIF(TRIM(event_id), '') AS event_id,
+        flight_date,
+        NULLIF(TRIM(status), '') AS status,
+        update_time,
         ROW_NUMBER() OVER (
-            PARTITION BY NULLIF(TRIM(source.event_id), '')
-            ORDER BY source.update_time DESC NULLS LAST
+            PARTITION BY NULLIF(TRIM(event_id), '')
+            ORDER BY update_time DESC NULLS LAST, source_priority DESC,
+                     import_row_number DESC NULLS LAST,
+                     topic, partition_id DESC, offset_id DESC, raw_text DESC
         ) AS rn
-    FROM public.kafka_messages_airport_raw AS source
+    FROM bronze.v_kafka_source_records
 )
 INSERT INTO stg.rejects (source_name, raw_text, reason)
 SELECT
-    'public.kafka_messages_airport_raw',
+    source_name,
     raw_text,
     CASE
         WHEN event_id IS NULL THEN 'missing event_id'
@@ -71,26 +86,29 @@ WHERE event_id IS NULL OR flight_date IS NULL OR status IS NULL
 INSERT INTO stg.quality_log (
     source_name, record_key, column_name, original_value, action_taken, reason
 )
-SELECT
-    'public.kafka_messages_airport_raw',
+SELECT DISTINCT
+    source.source_name,
     clean.event_id,
     'delay_minutes',
     source.delay_minutes::TEXT,
     'FIXED',
     'Cancelled flight cannot have delay minutes; set to 0'
-FROM public.kafka_messages_airport_raw AS source
+FROM bronze.v_kafka_source_records AS source
 JOIN stg.kafka_status_clean AS clean
   ON clean.event_id = NULLIF(TRIM(source.event_id), '')
  AND clean.update_time = source.update_time
 WHERE clean.status = 'Cancelled'
   AND COALESCE(source.delay_minutes, 0) <> 0
-UNION ALL
-SELECT
-    'public.kafka_messages_airport_raw',
+UNION
+SELECT DISTINCT
+    source.source_name,
     clean.event_id,
     'flight_id',
-    NULL,
+    COALESCE(NULLIF(TRIM(source.flight_id), ''), '(blank)'),
     'FLAGGED',
     'Blank flight_id; the status load will use UNKNOWN'
-FROM stg.kafka_status_clean AS clean
+FROM bronze.v_kafka_source_records AS source
+JOIN stg.kafka_status_clean AS clean
+  ON clean.event_id = NULLIF(TRIM(source.event_id), '')
+ AND clean.update_time = source.update_time
 WHERE clean.flight_id = 'UNKNOWN';

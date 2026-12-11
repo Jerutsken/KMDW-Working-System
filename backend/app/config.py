@@ -14,6 +14,11 @@ class Settings(BaseModel):
     supabase_anon_key: str = os.getenv("SUPABASE_ANON_KEY", "")
     database_url: str = os.getenv("SUPABASE_DB_URL", "")
     warehouse_readonly_database_url: str = os.getenv("SUPABASE_READONLY_DB_URL", "")
+    kafka_database_url: str = os.getenv("KAFKA_DATABASE_URL") or os.getenv("SUPABASE_DB_URL", "")
+    kafka_bootstrap_servers: str = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:19092")
+    kafka_topic: str = os.getenv("KAFKA_TOPIC", "flight-status-events")
+    kafka_consumer_group: str = os.getenv("KAFKA_CONSUMER_GROUP", "kmdw-flight-status-ingestor")
+    kafka_auto_offset_reset: str = os.getenv("KAFKA_AUTO_OFFSET_RESET", "earliest")
     auth_required: bool = os.getenv("AUTH_REQUIRED", "false").lower() == "true"
     allowed_origins: list[str] = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if x.strip()]
     upload_dir: Path = Path(os.getenv("UPLOAD_DIR", "/app/data/stage"))

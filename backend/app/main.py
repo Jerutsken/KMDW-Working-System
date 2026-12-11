@@ -5,9 +5,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import uuid
 from .config import settings
-from .storage import init_db, add_upload, list_uploads, count_uploads
+from .storage import (
+    add_upload,
+    count_pipeline_runs,
+    count_uploads,
+    get_pipeline_run,
+    init_db,
+    list_pipeline_runs,
+    list_uploads,
+)
 from .auth import current_user, require_operator
-from .pipeline import catalog, run_pipeline
+from .pipeline import PipelineRunFailure, catalog, run_pipeline
 from .warehouse import (
     WarehouseNotConfigured,
     WarehouseUnavailable,
@@ -79,9 +87,24 @@ async def upload_file(file:UploadFile=File(...)):
 def modules():
     return {"modules":catalog(),"ready":all(x["available"] for x in catalog() if x["name"]!="07_kafka_optional")}
 
+@app.get("/api/v1/pipeline/runs",dependencies=[Depends(current_user)])
+def pipeline_runs(limit:int=20):
+    safe_limit=max(1,min(limit,100))
+    return {"items":list_pipeline_runs(safe_limit),"total":count_pipeline_runs()}
+
+@app.get("/api/v1/pipeline/runs/{run_id}",dependencies=[Depends(current_user)])
+def pipeline_run_detail(run_id:int):
+    result=get_pipeline_run(run_id)
+    if result is None:
+        raise HTTPException(404,"Pipeline run not found")
+    return result
+
 @app.post("/api/v1/pipeline/run",dependencies=[Depends(require_operator)])
 async def pipeline_run():
-    try: result=await run_pipeline()
-    except RuntimeError as e: raise HTTPException(409,str(e))
-    except Exception as e: raise HTTPException(500,"Pipeline failed; inspect server logs for details") from e
-    return {"status":"completed","modules":result}
+    try:
+        return await run_pipeline()
+    except PipelineRunFailure as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"run_id":exc.run_id,"message":str(exc)},
+        ) from exc

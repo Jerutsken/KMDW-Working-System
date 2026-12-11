@@ -17,5 +17,62 @@ services:
     ports: ["5173:80"]
     depends_on: [api]
     restart: unless-stopped
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v25.2.2
+    profiles: ["kafka"]
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp
+      - "1"
+      - --memory
+      - 1G
+      - --reserve-memory
+      - 0M
+      - --node-id
+      - "0"
+      - --check=false
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"
+      - "19644:9644"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster info -X brokers=localhost:9092"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+  kafka-topic-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v25.2.2
+    profiles: ["kafka"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: >-
+      rpk topic create flight-status-events --partitions 3 --replicas 1
+      -X brokers=redpanda:9092
+      || rpk topic describe flight-status-events -X brokers=redpanda:9092
+    restart: "no"
+  kafka-worker:
+    build: ./backend
+    profiles: ["kafka"]
+    command: ["python", "-m", "app.kafka_ingest"]
+    env_file: .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_TOPIC: flight-status-events
+      KAFKA_DATABASE_URL: ${KAFKA_DATABASE_URL:-}
+    depends_on:
+      kafka-topic-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
 volumes:
   kmdw-data:
+  redpanda-data:

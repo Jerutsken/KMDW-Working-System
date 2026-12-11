@@ -22,6 +22,9 @@ function App() {
   const [warehouse, setWarehouse] = useState(null);
   const [warehouseError, setWarehouseError] = useState('');
   const [warehouseLoading, setWarehouseLoading] = useState(true);
+  const [pipelineRuns, setPipelineRuns] = useState([]);
+  const [pipelineError, setPipelineError] = useState('');
+  const [pipelineLoading, setPipelineLoading] = useState(true);
   const [authToken, setAuthToken] = useState(localStorage.getItem('kmdw_access_token') || '');
   const [email,setEmail]=useState(''); const [password,setPassword]=useState(''); const [authNotice,setAuthNotice]=useState('');
 
@@ -46,6 +49,28 @@ function App() {
       setWarehouseLoading(false);
     }
   };
+  const refreshPipelineRuns = async (token=authToken) => {
+    setPipelineLoading(true);
+    try {
+      const response = await fetch(`${API}/api/v1/pipeline/runs?limit=10`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const detail = typeof data.detail === 'string' ? data.detail : '';
+        throw new Error(response.status === 401 && !token
+          ? 'Sign in to view pipeline run history.'
+          : detail || `Pipeline history request failed (${response.status})`);
+      }
+      setPipelineRuns(data.items || []);
+      setPipelineError('');
+    } catch (error) {
+      setPipelineRuns([]);
+      setPipelineError(error instanceof Error ? error.message : 'Pipeline history is unavailable.');
+    } finally {
+      setPipelineLoading(false);
+    }
+  };
   useEffect(()=>{
     fetch(`${API}/health`)
       .then(r=>{if(!r.ok) throw new Error('API health check failed'); return r.json();})
@@ -53,9 +78,10 @@ function App() {
       .catch(()=>setBackend('Offline'));
     refreshActivity();
     refreshWarehouse();
+    refreshPipelineRuns();
   }, []);
-  const signIn=async(e)=>{e.preventDefault();setAuthNotice('Signing in…');try{const url=(import.meta.env.VITE_SUPABASE_URL||'').replace(/\/$/,'');const key=import.meta.env.VITE_SUPABASE_ANON_KEY||'';if(!url||!key)throw new Error('Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in frontend build environment');const r=await fetch(`${url}/auth/v1/token?grant_type=password`,{method:'POST',headers:{apikey:key,'Content-Type':'application/json'},body:JSON.stringify({email,password})});const d=await r.json();if(!r.ok)throw new Error(d.msg||d.message||'Invalid credentials');localStorage.setItem('kmdw_access_token',d.access_token);setAuthToken(d.access_token);setPassword('');setAuthNotice('Supabase session connected.');await Promise.all([refreshActivity(d.access_token),refreshWarehouse(d.access_token)]);}catch(err){setAuthNotice(err.message);}};
-  const signOut=()=>{localStorage.removeItem('kmdw_access_token');setAuthToken('');setAuthNotice('Signed out.');refreshActivity('');refreshWarehouse('');};
+  const signIn=async(e)=>{e.preventDefault();setAuthNotice('Signing in…');try{const url=(import.meta.env.VITE_SUPABASE_URL||'').replace(/\/$/,'');const key=import.meta.env.VITE_SUPABASE_ANON_KEY||'';if(!url||!key)throw new Error('Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in frontend build environment');const r=await fetch(`${url}/auth/v1/token?grant_type=password`,{method:'POST',headers:{apikey:key,'Content-Type':'application/json'},body:JSON.stringify({email,password})});const d=await r.json();if(!r.ok)throw new Error(d.msg||d.message||'Invalid credentials');localStorage.setItem('kmdw_access_token',d.access_token);setAuthToken(d.access_token);setPassword('');setAuthNotice('Supabase session connected.');await Promise.all([refreshActivity(d.access_token),refreshWarehouse(d.access_token),refreshPipelineRuns(d.access_token)]);}catch(err){setAuthNotice(err.message);}};
+  const signOut=()=>{localStorage.removeItem('kmdw_access_token');setAuthToken('');setAuthNotice('Signed out.');refreshActivity('');refreshWarehouse('');refreshPipelineRuns('');};
 
   const addFiles = async (list) => {
     const accepted = Array.from(list || []).filter((f) => /\.(csv|json|txt)$/i.test(f.name));
@@ -162,6 +188,46 @@ function App() {
             </div>
             <div className="pipeline-note"><Activity size={16}/><span>Kafka integration can be connected when the backend service is ready.</span></div>
           </article>
+        </section>
+
+        <section className="panel pipeline-history-panel" aria-label="Pipeline run history">
+          <div className="panel-heading">
+            <div><h2>Pipeline run history</h2><p>Durable status and per-module results from recent runs.</p></div>
+            <button className="text-button" type="button" onClick={() => refreshPipelineRuns()}>Refresh <Activity size={15}/></button>
+          </div>
+          {pipelineLoading && <div className="empty-row">Loading pipeline run history…</div>}
+          {!pipelineLoading && pipelineError && <div className="notice" role="alert">{pipelineError}</div>}
+          {!pipelineLoading && !pipelineError && pipelineRuns.length === 0 && <div className="empty-row">No pipeline runs have been recorded.</div>}
+          {!pipelineLoading && !pipelineError && pipelineRuns.length > 0 && (
+            <div className="pipeline-runs">
+              {pipelineRuns.map((run) => (
+                <article className="pipeline-run" key={run.run_id}>
+                  <div className="pipeline-run-top">
+                    <div><b>Run #{run.run_id}</b><small>{new Date(run.started_at).toLocaleString()}</small></div>
+                    <span className={`run-status ${run.status}`}>{run.status}</span>
+                  </div>
+                  <div className="pipeline-run-meta">
+                    <span>{run.modules.length} module{run.modules.length !== 1 ? 's' : ''}</span>
+                    {run.completed_at && <span>Finished {new Date(run.completed_at).toLocaleString()}</span>}
+                  </div>
+                  {run.error && <div className="pipeline-run-error">{run.error}</div>}
+                  {run.modules.length > 0 && (
+                    <details>
+                      <summary>Module results</summary>
+                      <ul className="module-results">
+                        {run.modules.map((module) => (
+                          <li key={module.module_name}>
+                            <span>{module.module_name}</span>
+                            <span className={`module-status ${module.status}`}>{module.status}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="analytics-grid" aria-label="Warehouse summary">

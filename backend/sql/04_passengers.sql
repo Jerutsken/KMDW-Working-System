@@ -1,5 +1,7 @@
-DELETE FROM stg.rejects WHERE source_name = 'public.passengers_raw';
-DELETE FROM stg.quality_log WHERE source_name = 'public.passengers_raw';
+DELETE FROM stg.rejects
+WHERE source_name IN ('public.passengers_raw', 'bronze.passenger_raw_lines');
+DELETE FROM stg.quality_log
+WHERE source_name IN ('public.passengers_raw', 'bronze.passenger_raw_lines');
 DROP TABLE IF EXISTS stg.passenger_crosswalk;
 DROP TABLE IF EXISTS stg.passenger_clean;
 DROP VIEW IF EXISTS stg.v_passenger_parsed;
@@ -7,15 +9,14 @@ DROP VIEW IF EXISTS stg.v_passenger_parsed;
 CREATE VIEW stg.v_passenger_parsed AS
 WITH source_rows AS (
     SELECT
-        source."PassengerKey" AS raw_key,
-        source."FullName" AS raw_name,
-        source."Email" AS raw_email,
-        source."LoyaltyStatus" AS raw_loyalty,
-        (source."PassengerKey" IS NOT NULL)::INT
-        + (source."FullName" IS NOT NULL)::INT
-        + (source."Email" IS NOT NULL)::INT
-        + (source."LoyaltyStatus" IS NOT NULL)::INT AS field_count
-    FROM public.passengers_raw AS source
+        source.lineno,
+        source.line AS raw_line,
+        source.parsed_key AS raw_key,
+        source.parsed_name AS raw_name,
+        source.parsed_email AS raw_email,
+        source.parsed_loyalty AS raw_loyalty,
+        source.parsed_field_count AS field_count
+    FROM bronze.passenger_raw_lines AS source
 ),
 normalized AS (
     SELECT
@@ -53,8 +54,8 @@ FROM normalized;
 
 INSERT INTO stg.rejects (source_name, raw_text, reason)
 SELECT
-    'public.passengers_raw',
-    CONCAT_WS(',', raw_key, raw_name, raw_email, raw_loyalty),
+    'bronze.passenger_raw_lines',
+    raw_line,
     reject_reason
 FROM stg.v_passenger_parsed
 WHERE reject_reason IS NOT NULL;
@@ -101,7 +102,7 @@ INSERT INTO stg.quality_log (
     source_name, record_key, column_name, original_value, action_taken, reason
 )
 SELECT
-    'public.passengers_raw', parsed.passenger_key, 'PassengerKey',
+    'bronze.passenger_raw_lines', parsed.passenger_key, 'PassengerKey',
     parsed.raw_key, 'FIXED',
     CASE
         WHEN TRIM(parsed.raw_key) ~ '^P0[0-9]+$' THEN 'leading zero removed from key'
@@ -112,7 +113,7 @@ WHERE parsed.reject_reason IS NULL
   AND parsed.passenger_key <> TRIM(parsed.raw_key)
 UNION ALL
 SELECT
-    'public.passengers_raw', parsed.passenger_key, 'Email',
+    'bronze.passenger_raw_lines', parsed.passenger_key, 'Email',
     parsed.raw_email, 'FIXED',
     CASE
         WHEN TRIM(parsed.raw_key) ~ '^P0[0-9]+$'
@@ -125,7 +126,7 @@ WHERE parsed.reject_reason IS NULL
   AND parsed.email <> LOWER(TRIM(parsed.raw_email))
 UNION ALL
 SELECT
-    'public.passengers_raw', parsed.passenger_key, 'Email',
+    'bronze.passenger_raw_lines', parsed.passenger_key, 'Email',
     parsed.raw_email, 'FIXED', 'invalid email set to NULL'
 FROM stg.v_passenger_parsed AS parsed
 WHERE parsed.reject_reason IS NULL
@@ -133,7 +134,7 @@ WHERE parsed.reject_reason IS NULL
   AND COALESCE(TRIM(parsed.raw_email), '') <> ''
 UNION ALL
 SELECT
-    'public.passengers_raw', crosswalk.old_key, 'PassengerKey',
+    'bronze.passenger_raw_lines', crosswalk.old_key, 'PassengerKey',
     crosswalk.old_key, 'MERGED',
     'same email as ' || crosswalk.kept_key || ' - older key merged, most recent key kept'
     || CASE

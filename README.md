@@ -2,7 +2,7 @@
 
 This bundle wires the React/Vite frontend to a FastAPI service, supports CSV/JSON/TXT uploads into a persistent staging directory, records activity, checks API health, validates Supabase access tokens, provides read-only warehouse reporting, and includes an ordered PostgreSQL SQL-module runner.
 
-> **Scope note:** The new Supabase project now contains the imported public source tables plus the adapted Silver/Gold schemas and reporting views. Ordered, version-controlled transformation modules are in `backend/sql`; they preserve the imported `public` tables and write to `stg`, `dw`, and `mart`. The passenger and Kafka sources were imported in structured form, so their original line/JSON serialization is not preserved. A restricted `kmdw_dashboard_reader` role and `SUPABASE_READONLY_DB_URL` are configured for dashboard reporting.
+> **Scope note:** The new Supabase project contains unchanged structured source copies in `public`, historical passenger-line/Kafka-JSON sources in `bronze`, and adapted Silver/Gold schemas and reporting views. The SQL modules read the restored Bronze sources for passengers and Kafka while preserving the original public tables; new live Kafka payload bytes go to a separate Bronze table. A restricted `kmdw_dashboard_reader` role and `SUPABASE_READONLY_DB_URL` are configured for dashboard reporting.
 
 ## Run locally (Docker)
 
@@ -17,7 +17,7 @@ Frontend: http://localhost:5173
 API docs: http://localhost:8000/docs  
 Health: http://localhost:8000/health
 
-Local uploads are saved to the named Docker volume `kmdw-data:/app/data/stage`; upload activity is persisted in SQLite in that volume. This is a staging service, not yet a bronze loader: mapping uploads into bronze tables requires the group's DDL and ingestion rules.
+Local uploads are saved to the named Docker volume `kmdw-data:/app/data/stage`; upload activity is persisted in SQLite in that volume. Uploaded files remain in staging and are not loaded into Bronze. Kafka uses its separate optional ingestion flow described below.
 
 ## Run without Docker
 
@@ -60,11 +60,47 @@ See [the Supabase validation report](./docs/supabase-validation.md) for the base
 | GET | `/api/v1/files` | Upload activity | Authenticated when enabled |
 | POST | `/api/v1/files` | Multipart CSV/JSON/TXT upload to stage | Operator |
 | GET | `/api/v1/pipeline/modules` | Ordered SQL-module availability | Authenticated when enabled |
-| POST | `/api/v1/pipeline/run` | Transactional module execution | Operator |
+| GET | `/api/v1/pipeline/runs` | Recent durable pipeline runs and module outcomes (`?limit=1-100`) | Authenticated when enabled |
+| GET | `/api/v1/pipeline/runs/{run_id}` | One pipeline run with per-module outcomes | Authenticated when enabled |
+| POST | `/api/v1/pipeline/run` | Transactional module execution; returns its persisted run record | Operator |
 
 ## SQL runner integration
 
 See `backend/sql/README.md`. Add the team's original, reviewed SQL files using the ordered names documented there. Each module is run in its own PostgreSQL transaction. The runner uses a direct Postgres connection because DDL and non-public schemas are not generally suitable for PostgREST RPC. The optional Kafka module may be omitted. The run is serialized in-process; for multi-replica deployments add a PostgreSQL advisory lock or a durable job queue before allowing concurrent execution.
+
+Pipeline run and per-module statuses are stored in the backend SQLite database configured by `ACTIVITY_DB`, alongside upload activity. The dashboard lists recent run outcomes; detailed module statuses are expandable. Keep the SQLite database on persistent storage (the Docker Compose `kmdw-data` volume does this). Failed run history stores the failing module and exception type, not raw database error details; full diagnostic exceptions are written to backend logs.
+
+## Kafka ingestion (local development)
+
+The historical passenger export is preserved in `bronze.passenger_raw_lines` (`lineno`, the exact original `line`, and parsed fields); the historical Kafka export is preserved in `bronze.kafka_raw_history` (`msg` as its original JSON text plus parsed fields). The existing structured `public` tables remain unchanged as comparison copies. New Kafka records are stored append-only in `bronze.kafka_messages`, retaining raw bytes and topic/partition/offset. The passenger and Kafka SQL modules read the restored Bronze sources when rebuilding Silver and Gold. The migrations in `backend/sql/migrations` add these tables and the unified Kafka source view without moving or rewriting public rows.
+
+The supplied historical exports have been imported: 2,831 passenger lines and 970 Kafka messages. Read-only comparisons confirmed the parsed rows match the existing public copies, and the historical `line`/`msg` values are preserved exactly. The new live-message table is still empty until a Kafka producer sends events.
+
+The optional Docker Compose profile runs a local Redpanda broker, creates the `flight-status-events` topic, and starts a continuous consumer:
+
+```bash
+docker compose --profile kafka up --build
+```
+
+In another terminal, publish one synthetic event to verify the local flow:
+
+```bash
+docker compose --profile kafka exec kafka-worker python -m app.kafka_producer
+```
+
+The expected JSON fields are `event_id`, `flight_id`, `flight_date` (`YYYY-MM-DD`), `status`, `delay_minutes`, and `update_time` (ISO 8601). The consumer stores the original Kafka bytes and Kafka topic/partition/offset, then commits the offset only after the database transaction succeeds. Replayed offsets are safe because the database key is `(topic, partition_id, offset_id)`. Malformed JSON is retained with its raw bytes and null parsed fields for later rejection/audit.
+
+To repeat this one-time import in a fresh project, first apply the Bronze migrations, then from the `backend` directory run:
+
+```powershell
+python -m app.import_historical_sources `
+  "C:\path\to\passengers_raw_rows.csv" `
+  "C:\path\to\kafka_raw_rows.csv"
+```
+
+The importer reads the workspace `.env`, verifies its Supabase project identity, and refuses to overwrite non-empty history tables. It prints row counts only, not passenger or message contents. The current project has already been imported, so rerunning it there will stop safely.
+
+By default the worker uses `SUPABASE_DB_URL` for local development; set `KAFKA_DATABASE_URL` to a dedicated writer role before deployment. Never use a database URL in browser code. The worker continuously ingests to Bronze, but Silver/Gold are still rebuilt by the existing pipeline endpoint; Kafka ingestion does not automatically run the full warehouse pipeline. A real feed still requires an upstream producer and a broker/topic, which have not been provided. Running the sample producer will add one synthetic event to the configured Supabase project when the worker consumes it.
 
 ## Production hardening checklist
 
@@ -72,7 +108,8 @@ See `backend/sql/README.md`. Add the team's original, reviewed SQL files using t
 - Use a separate TLS-enabled, read-only database role for warehouse reporting and a controlled privileged credential for approved pipeline operations; do not use service-role keys or database URLs in browser code.
 - Restrict CORS to the deployed frontend origin.
 - Add malware/content scanning and upload quotas; move staging to private object storage for multi-instance deployment.
-- Add durable pipeline run records, cross-process locking, structured logs, metrics, and backups.
+- Add cross-process locking, structured logs, metrics, and backups. Pipeline run records are persisted locally in SQLite; for multiple backend replicas, move run tracking to shared durable storage or a job queue.
+- For Kafka deployment, replace local Redpanda with the approved managed broker, configure TLS/SASL secrets, and use a least-privilege writer role for `bronze.kafka_messages`.
 - Review SQL scripts for destructive DDL and confirm idempotency/rollback semantics in a non-production project.
 - Configure secrets in deployment platform, never commit `.env`.
 
