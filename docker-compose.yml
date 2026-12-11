@@ -1,0 +1,21 @@
+services:
+  api:
+    build: ./backend
+    env_file: .env
+    ports: ["8000:8000"]
+    volumes:
+      - kmdw-data:/app/data
+      - ./backend/sql:/app/sql:ro
+    restart: unless-stopped
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+        VITE_SUPABASE_URL: ${SUPABASE_URL}
+        VITE_SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
+    ports: ["5173:80"]
+    depends_on: [api]
+    restart: unless-stopped
+volumes:
+  kmdw-data:
