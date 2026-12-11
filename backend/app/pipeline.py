@@ -8,9 +8,12 @@ from .storage import (
     finish_pipeline_module,
     get_pipeline_run,
     init_db,
+    mark_imported_uploads_processed,
+    note_imported_uploads_pipeline_failure,
     start_pipeline_module,
     start_pipeline_run,
 )
+from .staged_ingestion import StagedUploadError, ingest_staged_uploads
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +22,7 @@ MODULES = [
  "05_agency", "06_corporate", "07_kafka_optional", "gold_04", "gold_05", "gold_06", "gold_07"
 ]
 _lock = asyncio.Lock()
+_DATABASE_LOCK_KEY = 1263357015
 
 
 class PipelineRunFailure(RuntimeError):
@@ -27,6 +31,28 @@ class PipelineRunFailure(RuntimeError):
         self.run_id = run_id
         self.status_code = status_code
 
+
+class MissingRequiredSources(ValueError):
+    pass
+
+
+SOURCE_PREFLIGHT_SQL = """
+SELECT ARRAY_REMOVE(ARRAY[
+    CASE WHEN (SELECT COUNT(*) FROM public.airlines_raw) = 0 THEN 'public.airlines_raw' END,
+    CASE WHEN (SELECT COUNT(*) FROM public.flights_raw) = 0 THEN 'public.flights_raw' END,
+    CASE WHEN (SELECT COUNT(*) FROM public.airports_raw) = 0 THEN 'public.airports_raw' END,
+    CASE WHEN (SELECT COUNT(*) FROM public."travel_agency_sales_001.csv") = 0
+         THEN 'public.travel_agency_sales_001.csv' END,
+    CASE WHEN (SELECT COUNT(*) FROM public.factairlinesales_source1_corporate_raw) = 0
+         THEN 'public.factairlinesales_source1_corporate_raw' END,
+    CASE WHEN (SELECT COUNT(*) FROM bronze.passenger_raw_lines) = 0
+         THEN 'bronze.passenger_raw_lines' END,
+    CASE WHEN (SELECT COUNT(*) FROM bronze.kafka_raw_history) = 0
+         THEN 'bronze.kafka_raw_history' END
+], NULL) AS missing_sources
+"""
+
+
 def catalog():
     return [{"name":n,"file":f"{n}.sql","available":(settings.sql_dir/f"{n}.sql").is_file()} for n in MODULES]
 
@@ -34,6 +60,7 @@ async def run_pipeline():
     init_db()
     run_id = create_pipeline_run()
     connection = None
+    advisory_lock_acquired = False
     active_module = None
     try:
         absent = [
@@ -55,6 +82,34 @@ async def run_pipeline():
             import asyncpg
 
             connection = await asyncpg.connect(settings.database_url)
+            await connection.fetchval(
+                f"SELECT pg_advisory_lock({_DATABASE_LOCK_KEY})"
+            )
+            advisory_lock_acquired = True
+            active_module = "staged_ingestion"
+            start_pipeline_module(run_id, active_module)
+            ingestion = await ingest_staged_uploads(connection, run_id)
+            finish_pipeline_module(
+                run_id,
+                active_module,
+                "completed",
+                f"Imported {len(ingestion['imported'])} snapshot file(s); "
+                f"{len(ingestion['unsupported'])} unsupported file(s).",
+            )
+            active_module = None
+
+            active_module = "source_preflight"
+            start_pipeline_module(run_id, active_module)
+            missing_sources = await connection.fetchval(SOURCE_PREFLIGHT_SQL)
+            if missing_sources:
+                raise MissingRequiredSources(
+                    "Required warehouse sources are empty: "
+                    + ", ".join(missing_sources)
+                    + "."
+                )
+            finish_pipeline_module(run_id, active_module, "completed")
+            active_module = None
+
             for module in MODULES:
                 active_module = module
                 start_pipeline_module(run_id, module)
@@ -81,10 +136,12 @@ async def run_pipeline():
                 finish_pipeline_module(run_id, module, "completed")
                 active_module = None
 
+            mark_imported_uploads_processed()
             complete_pipeline_run(run_id)
             result = get_pipeline_run(run_id)
             if result is None:
                 raise RuntimeError(f"Completed pipeline run {run_id} could not be loaded.")
+            result["ingestion"] = ingestion
             return result
     except PipelineRunFailure:
         raise
@@ -97,6 +154,11 @@ async def run_pipeline():
                 "Pipeline task was cancelled.",
             )
         fail_pipeline_run(run_id, "Pipeline task was cancelled.")
+        if active_module != "staged_ingestion":
+            note_imported_uploads_pipeline_failure(
+                run_id,
+                "Snapshot imported; pipeline was cancelled before rebuilding finished.",
+            )
         raise
     except Exception as exc:
         if active_module:
@@ -108,7 +170,14 @@ async def run_pipeline():
             )
         error = f"{active_module or 'pipeline'}: {type(exc).__name__}"
         fail_pipeline_run(run_id, error)
+        if active_module != "staged_ingestion":
+            note_imported_uploads_pipeline_failure(
+                run_id,
+                f"Imported snapshot; pipeline stopped at {active_module or 'pipeline'}.",
+            )
         logger.exception("Pipeline run %s failed", run_id)
+        if isinstance(exc, (StagedUploadError, MissingRequiredSources)):
+            raise PipelineRunFailure(run_id, 422, str(exc)) from exc
         raise PipelineRunFailure(
             run_id,
             500,
@@ -116,4 +185,13 @@ async def run_pipeline():
         ) from exc
     finally:
         if connection is not None:
+            if advisory_lock_acquired:
+                try:
+                    await connection.fetchval(
+                        f"SELECT pg_advisory_unlock({_DATABASE_LOCK_KEY})"
+                    )
+                except Exception:
+                    logger.exception(
+                        "Could not release the database pipeline lock; closing the connection."
+                    )
             await connection.close()

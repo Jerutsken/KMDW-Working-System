@@ -326,3 +326,15 @@ SELECT status_name, sales, ticket_revenue, pct_of_ticket_revenue
 FROM mart.q1_revenue_by_status
 WHERE link_order = 1
 ORDER BY sort_order;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'kmdw_dashboard_reader') THEN
+        EXECUTE 'GRANT USAGE ON SCHEMA mart TO kmdw_dashboard_reader';
+        EXECUTE 'GRANT SELECT ON mart.api_dashboard_sales_summary TO kmdw_dashboard_reader';
+        EXECUTE 'GRANT SELECT ON mart.api_dashboard_flight_status_summary TO kmdw_dashboard_reader';
+        EXECUTE 'GRANT SELECT ON mart.api_dashboard_quality_summary TO kmdw_dashboard_reader';
+        EXECUTE 'GRANT SELECT ON mart.api_dashboard_revenue_by_status TO kmdw_dashboard_reader';
+    END IF;
+END
+$$;

@@ -14,6 +14,8 @@ class FakePipelineConnection:
         self.fail = fail
         self.closed = False
         self.executed_sql = None
+        self.missing_sources = []
+        self.lock_queries = []
 
     @asynccontextmanager
     async def transaction(self):
@@ -23,6 +25,12 @@ class FakePipelineConnection:
         self.executed_sql = _sql
         if self.fail:
             raise RuntimeError("sensitive database detail")
+
+    async def fetchval(self, sql):
+        self.lock_queries.append(sql)
+        if "missing_sources" in sql:
+            return self.missing_sources
+        return None
 
     async def close(self):
         self.closed = True
@@ -83,8 +91,11 @@ class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
             result = await pipeline.run_pipeline()
 
         self.assertEqual(result["status"], "succeeded")
-        self.assertEqual(result["modules"][0]["status"], "completed")
+        self.assertEqual(result["modules"][-1]["module_name"], "test_module")
+        self.assertEqual(result["modules"][-1]["status"], "completed")
         self.assertEqual(connection.executed_sql, "SELECT 1;")
+        self.assertEqual(result["ingestion"]["imported"], [])
+        self.assertEqual(len(connection.lock_queries), 3)
         self.assertTrue(connection.closed)
 
     async def test_failed_module_is_recorded_without_database_error_detail(self):
@@ -98,11 +109,30 @@ class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
 
         result = storage.get_pipeline_run(raised.exception.run_id)
         self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["modules"][0]["status"], "failed")
-        self.assertEqual(result["modules"][0]["detail"], "RuntimeError")
+        self.assertEqual(result["modules"][-1]["module_name"], "test_module")
+        self.assertEqual(result["modules"][-1]["status"], "failed")
+        self.assertEqual(result["modules"][-1]["detail"], "RuntimeError")
         self.assertEqual(result["error"], "test_module: RuntimeError")
         self.assertNotIn("sensitive database detail", str(result))
         self.assertTrue(connection.closed)
+
+    async def test_empty_required_sources_stop_before_running_sql(self):
+        connection = FakePipelineConnection()
+        connection.missing_sources = ["public.airports_raw"]
+        with patch(
+            "asyncpg.connect",
+            new=AsyncMock(return_value=connection),
+        ):
+            with self.assertRaises(pipeline.PipelineRunFailure) as raised:
+                await pipeline.run_pipeline()
+
+        result = storage.get_pipeline_run(raised.exception.run_id)
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertIn("public.airports_raw", str(raised.exception))
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["modules"][-1]["module_name"], "source_preflight")
+        self.assertEqual(result["modules"][-1]["status"], "failed")
+        self.assertIsNone(connection.executed_sql)
 
 
 class PipelineHistoryApiTests(unittest.TestCase):
@@ -130,6 +160,24 @@ class PipelineHistoryApiTests(unittest.TestCase):
         self.assertEqual(response.json()["items"][0]["run_id"], run_id)
         self.assertEqual(detail.json()["status"], "queued")
         self.assertEqual(missing.status_code, 404)
+
+    def test_file_route_reports_staged_count_and_status_details(self):
+        with TestClient(main.app) as client:
+            upload_id = storage.add_upload("unknown.csv", "unknown.csv", 10, ".csv")
+            storage.update_upload_status(
+                upload_id,
+                "Staged",
+                "Unsupported file type or CSV headers.",
+            )
+            response = client.get("/api/v1/files")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["total"], 1)
+        self.assertEqual(response.json()["staged"], 1)
+        self.assertEqual(
+            response.json()["items"][0]["status_detail"],
+            "Unsupported file type or CSV headers.",
+        )
 
 
 if __name__ == "__main__":

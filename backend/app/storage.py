@@ -21,7 +21,8 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, original_name TEXT NOT NULL,
             stored_name TEXT NOT NULL, size_bytes INTEGER NOT NULL,
             extension TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Staged',
-            created_at TEXT NOT NULL)""")
+            created_at TEXT NOT NULL, status_detail TEXT,
+            pipeline_run_id INTEGER)""")
         c.execute("""CREATE TABLE IF NOT EXISTS pipeline_runs(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed')),
@@ -37,6 +38,13 @@ def init_db():
             completed_at TEXT,
             detail TEXT,
             UNIQUE(run_id, module_name))""")
+        upload_columns = {
+            row["name"] for row in c.execute("PRAGMA table_info(uploads)").fetchall()
+        }
+        if "status_detail" not in upload_columns:
+            c.execute("ALTER TABLE uploads ADD COLUMN status_detail TEXT")
+        if "pipeline_run_id" not in upload_columns:
+            c.execute("ALTER TABLE uploads ADD COLUMN pipeline_run_id INTEGER")
 
 def add_upload(original, stored, size, ext):
     with connect() as c:
@@ -48,9 +56,62 @@ def list_uploads(limit=100):
     with connect() as c:
         return [dict(r) for r in c.execute("SELECT * FROM uploads ORDER BY id DESC LIMIT ?",(limit,)).fetchall()]
 
+def claim_staged_uploads(run_id):
+    with connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        uploads = c.execute(
+            "SELECT * FROM uploads WHERE status='Staged' ORDER BY id"
+        ).fetchall()
+        for upload in uploads:
+            c.execute(
+                """UPDATE uploads
+                   SET status='Processing', status_detail=NULL, pipeline_run_id=?
+                   WHERE id=? AND status='Staged'""",
+                (run_id, upload["id"]),
+            )
+        return [dict(upload) for upload in uploads]
+
+def update_upload_status(upload_id, status, detail=None, pipeline_run_id=None):
+    with connect() as c:
+        c.execute(
+            """UPDATE uploads
+               SET status=?, status_detail=?, pipeline_run_id=COALESCE(?, pipeline_run_id)
+               WHERE id=?""",
+            (status, detail, pipeline_run_id, upload_id),
+        )
+
+def update_claimed_uploads(run_id, status, detail=None):
+    with connect() as c:
+        c.execute(
+            """UPDATE uploads SET status=?, status_detail=?
+               WHERE pipeline_run_id=? AND status='Processing'""",
+            (status, detail, run_id),
+        )
+
+def mark_imported_uploads_processed():
+    with connect() as c:
+        c.execute(
+            """UPDATE uploads SET status='Processed', status_detail=NULL
+               WHERE status='Imported'"""
+        )
+
+def note_imported_uploads_pipeline_failure(run_id, detail):
+    with connect() as c:
+        c.execute(
+            """UPDATE uploads SET status_detail=?
+               WHERE pipeline_run_id=? AND status='Imported'""",
+            (detail, run_id),
+        )
+
 def count_uploads():
     with connect() as c:
         return c.execute("SELECT COUNT(*) FROM uploads").fetchone()[0]
+
+def count_staged_uploads():
+    with connect() as c:
+        return c.execute(
+            "SELECT COUNT(*) FROM uploads WHERE status='Staged'"
+        ).fetchone()[0]
 
 def create_pipeline_run():
     with connect() as c:

@@ -8,6 +8,7 @@ from .config import settings
 from .storage import (
     add_upload,
     count_pipeline_runs,
+    count_staged_uploads,
     count_uploads,
     get_pipeline_run,
     init_db,
@@ -60,7 +61,11 @@ async def warehouse_summary():
 
 @app.get("/api/v1/files",dependencies=[Depends(current_user)])
 def files(limit:int=100):
-    return {"items":list_uploads(max(1,min(limit,500))),"total":count_uploads()}
+    return {
+        "items": list_uploads(max(1, min(limit, 500))),
+        "total": count_uploads(),
+        "staged": count_staged_uploads(),
+    }
 
 @app.post("/api/v1/files",dependencies=[Depends(require_operator)])
 async def upload_file(file:UploadFile=File(...)):

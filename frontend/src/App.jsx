@@ -25,11 +25,14 @@ function App() {
   const [pipelineRuns, setPipelineRuns] = useState([]);
   const [pipelineError, setPipelineError] = useState('');
   const [pipelineLoading, setPipelineLoading] = useState(true);
+  const [pipelineRunning, setPipelineRunning] = useState(false);
+  const [pipelineActionMessage, setPipelineActionMessage] = useState('');
+  const [pipelineActionError, setPipelineActionError] = useState('');
   const [authToken, setAuthToken] = useState(localStorage.getItem('kmdw_access_token') || '');
   const [email,setEmail]=useState(''); const [password,setPassword]=useState(''); const [authNotice,setAuthNotice]=useState('');
 
   const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
-  const refreshActivity = async (token=authToken) => { try { const r=await fetch(`${API}/api/v1/files`,{headers:token ? {Authorization:`Bearer ${token}`} : {}}); if(!r.ok) throw new Error(); const data=await r.json(); setTotalUploads(data.total || 0); setActivity(data.items.map(x=>({name:x.original_name,type:x.extension.replace('.','').toUpperCase(),size:formatSize(x.size_bytes),stage:'Stage',status:x.status,time:new Date(x.created_at).toLocaleString()}))); } catch { setBackend('Offline / auth required'); } };
+  const refreshActivity = async (token=authToken) => { try { const r=await fetch(`${API}/api/v1/files`,{headers:token ? {Authorization:`Bearer ${token}`} : {}}); if(!r.ok) throw new Error(); const data=await r.json(); setTotalUploads(data.staged ?? data.total ?? 0); setActivity(data.items.map(x=>({name:x.original_name,type:x.extension.replace('.','').toUpperCase(),size:formatSize(x.size_bytes),stage:'Stage',status:x.status,detail:x.status_detail,time:new Date(x.created_at).toLocaleString()}))); } catch { setBackend('Offline / auth required'); } };
   const refreshWarehouse = async (token=authToken) => {
     setWarehouseLoading(true);
     try {
@@ -94,6 +97,42 @@ function App() {
     }
     setNotice(`${successes} file(s) uploaded to backend staging.${failures.length ? ' Errors: '+failures.join('; ') : ''}`);
     await refreshActivity(); setFiles([]);
+  };
+
+  const runPipeline = async () => {
+    setPipelineRunning(true);
+    setPipelineActionMessage('');
+    setPipelineActionError('');
+    try {
+      const response = await fetch(`${API}/api/v1/pipeline/run`, {
+        method: 'POST',
+        headers
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const detail = typeof data.detail === 'string'
+          ? data.detail
+          : data.detail?.message;
+        throw new Error(detail || `Pipeline request failed (${response.status})`);
+      }
+
+      const imported = data.ingestion?.imported || [];
+      const warnings = data.ingestion?.warnings || [];
+      const outcome = imported.length
+        ? `Imported ${imported.length} staged snapshot file(s).`
+        : 'No supported staged snapshots; rebuilt from current source tables.';
+      setPipelineActionMessage(
+        `Pipeline run #${data.run_id} succeeded. ${outcome}${warnings.length ? ` ${warnings.join(' ')}` : ''}`
+      );
+      await Promise.all([refreshPipelineRuns(), refreshWarehouse(), refreshActivity()]);
+    } catch (error) {
+      setPipelineActionError(
+        error instanceof Error ? error.message : 'Pipeline run failed.'
+      );
+      await Promise.all([refreshPipelineRuns(), refreshActivity()]);
+    } finally {
+      setPipelineRunning(false);
+    }
   };
 
   const formatSize = (bytes) => bytes < 1024 * 1024
@@ -176,7 +215,7 @@ function App() {
           </article>
 
           <article className="panel pipeline-panel" id="pipeline">
-            <div className="panel-heading"><div><h2>Data pipeline</h2><p>Understand how data moves through the warehouse.</p></div><button className="text-button">View details <ArrowUpRight size={15}/></button></div>
+            <div className="panel-heading"><div><h2>Data pipeline</h2><p>Load staged snapshots, then rebuild Silver and Gold.</p></div><button className="primary-button pipeline-run-button" type="button" onClick={runPipeline} disabled={pipelineRunning}>{pipelineRunning ? 'Running…' : 'Run pipeline'} <Activity size={15}/></button></div>
             <div className="pipeline">
               <div className="pipeline-step"><div className="stage-icon stage-gray"><UploadCloud size={19}/></div><div><b>Stage</b><small>File landing area</small></div><span className="stage-tag">Input</span></div>
               <div className="pipeline-connector"></div>
@@ -186,7 +225,9 @@ function App() {
               <div className="pipeline-connector"></div>
               <div className="pipeline-step"><div className="stage-icon stage-green"><CheckCircle2 size={19}/></div><div><b>Gold</b><small>Analytics-ready data</small></div><span className="stage-tag">Curated</span></div>
             </div>
-            <div className="pipeline-note"><Activity size={16}/><span>Kafka integration can be connected when the backend service is ready.</span></div>
+            <div className="pipeline-note"><Activity size={16}/><span>Supported staged CSVs replace their matching source tables on click. Live Kafka runs separately.</span></div>
+            {pipelineActionMessage && <div className="notice" role="status">{pipelineActionMessage}</div>}
+            {pipelineActionError && <div className="notice pipeline-action-error" role="alert">{pipelineActionError}</div>}
           </article>
         </section>
 
@@ -277,7 +318,7 @@ function App() {
         <section className="panel activity-panel" id="activity">
           <div className="panel-heading"><div><h2>Recent file activity</h2><p>Latest files and their current workflow status.</p></div><button className="text-button">View all <ArrowUpRight size={15}/></button></div>
           <div className="table-wrap"><table><thead><tr><th>FILE NAME</th><th>SIZE</th><th>STAGE</th><th>STATUS</th><th>LAST UPDATED</th><th></th></tr></thead><tbody>
-            {filtered.map((item,i)=><tr key={`${item.name}-${i}`}><td><div className="file-cell"><span className={`file-icon ${item.type.toLowerCase()}`}>{fileIcon(item.type)}</span><b>{item.name}</b></div></td><td>{item.size}</td><td><span className="stage-label">{item.stage}</span></td><td><span className={`status-label ${item.status === 'Queued' ? 'queued' : item.status === 'Ready to integrate' ? 'ready' : 'completed'}`}><span/> {item.status}</span></td><td>{item.time}</td><td><button className="row-menu" aria-label="More options"><MoreHorizontal size={18}/></button></td></tr>)}
+            {filtered.map((item,i)=><tr key={`${item.name}-${i}`}><td><div className="file-cell"><span className={`file-icon ${item.type.toLowerCase()}`}>{fileIcon(item.type)}</span><b>{item.name}</b></div></td><td>{item.size}</td><td><span className="stage-label">{item.stage}</span></td><td><span className={`status-label ${item.status.toLowerCase().replace(/\s+/g, '-')}`}><span/> {item.status}</span>{item.detail && <small className="activity-status-detail">{item.detail}</small>}</td><td>{item.time}</td><td><button className="row-menu" aria-label="More options"><MoreHorizontal size={18}/></button></td></tr>)}
             {filtered.length === 0 && <tr><td colSpan="6" className="empty-row">No matching files found.</td></tr>}
           </tbody></table></div>
           <div className="table-footer">Showing {filtered.length} file{filtered.length !== 1 ? 's' : ''}<span><Clock3 size={14}/> Persisted backend upload activity</span></div>
